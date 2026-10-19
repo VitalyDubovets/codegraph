@@ -4,6 +4,7 @@
  * Coordinates all reference resolution strategies.
  */
 
+import { matchGdscriptRef } from './gdscript';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node, UnresolvedReference, Edge } from '../types';
@@ -1295,6 +1296,12 @@ export class ReferenceResolver {
     // to nothing the project declares.
     const asserted = matchGoAssertedCall(ref, this.context);
     if (asserted !== undefined) return asserted;
+
+    // A GDScript member call or signal reference carries its receiver's static
+    // type (see ./gdscript): a member of that class or its `extends` chain, or
+    // nothing — never a namesake found by the strategies below.
+    const gdscript = matchGdscriptRef(ref, this.context);
+    if (gdscript !== undefined) return gdscript;
 
     // A section or snippet a Shopify theme's file names is that theme's own,
     // or nothing: Shopify never looks in another theme (see ./shopify-themes).

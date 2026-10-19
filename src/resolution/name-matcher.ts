@@ -4,6 +4,7 @@
  * Handles symbol name matching for reference resolution.
  */
 
+import { clearGdscriptMemos } from './gdscript';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Language, Node } from '../types';
@@ -12862,6 +12863,7 @@ function getInferScanStates(context: ResolutionContext): Map<string, InferScanSt
 
 /** Drop the per-context scan states (see ReferenceResolver.clearCaches). */
 export function clearNameMatcherMemos(context: ResolutionContext): void {
+  clearGdscriptMemos(context);
   INFER_SCAN_STATES.delete(context);
   PYTHON_MEMBER_LINES.delete(context);
   PYTHON_STATEMENT_STARTS.delete(context);
