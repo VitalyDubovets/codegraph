@@ -540,7 +540,8 @@ describe('gdscript resolution: review regressions', () => {
   });
 });
 
-describe('gdscript resolution: incremental sync converges with a full index', () => {
+// Each case indexes twice (sync, then a fresh copy).
+describe('gdscript resolution: incremental sync converges with a full index', { timeout: 30_000 }, () => {
   async function syncedVsFresh(
     files: Record<string, string>,
     edit: (dir: string) => void,
@@ -667,6 +668,9 @@ describe('gdscript resolution: chaos regressions', () => {
         '\tvar x = IdleState.new()',
         '\tx = RunState.new()',
         '\tx.update(dt)',
+        'func param(p = IdleState.new()) -> void:',
+        '\tp = RunState.new()',
+        '\tp.update(0.0)',
       ),
     });
     expect(g.edges('calls')).toEqual(['machine.gd::_process -> IdleState::update']);

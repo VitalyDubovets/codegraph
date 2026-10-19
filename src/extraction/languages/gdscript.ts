@@ -267,11 +267,13 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
       if (!ident) continue;
       const declared = typeText(getChildByField(p, 'type'), source);
       const value = getChildByField(p, 'value');
+      const name = getNodeText(ident, source);
       locals.push({
-        name: getNodeText(ident, source),
+        name,
         at: scope.startIndex,
         end: scope.endIndex,
-        type: once(() => (declared ? `{${declared}}` : value ? expressionType(value, ctx) : null) ?? '?'),
+        // An untyped `p = A.new()` reassigned in the body to another type is a Variant.
+        type: once(() => (declared ? `{${declared}}` : value ? untypedType(name, value, ctx, scope.startIndex, scope.endIndex) : null) ?? '?'),
       });
     }
   };
