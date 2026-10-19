@@ -150,6 +150,8 @@ interface LocalBinding {
   name: string;
   /** Where the binding takes effect: uses before it do not see it. */
   at: number;
+  /** Where its scope ends (the block, loop or lambda it is declared in). */
+  end: number;
   /** The receiver expression of its type, computed on first use. */
   type: () => string | null;
 }
@@ -158,12 +160,25 @@ interface LocalBinding {
 let localsFile = '';
 let localsCache = new Map<number, LocalBinding[]>();
 
+/** Nodes whose parameters and body hold locals: functions, lambdas, property accessors. */
+const LOCAL_SCOPES = new Set(['function_definition', 'constructor_definition', 'lambda', 'set_body', 'get_body']);
+
+/**
+ * The outermost function-like node around `node` (within its class): its
+ * walk also binds the locals of every block and lambda nested in it, each
+ * with its own scope end. A lambda in a class-level initializer is its own root.
+ */
 function enclosingFunction(node: SyntaxNode): SyntaxNode | null {
+  let root: SyntaxNode | null = null;
   for (let n = node.parent; n; n = n.parent) {
-    if (n.type === 'function_definition' || n.type === 'constructor_definition') return n;
-    if (n.type === 'class_definition' || n.type === 'source') return null;
+    if (LOCAL_SCOPES.has(n.type)) root = n;
+    if (n.type === 'class_definition' || n.type === 'source') break;
   }
-  return null;
+  return root;
+}
+
+function parameterList(fn: SyntaxNode): SyntaxNode | null {
+  return getChildByField(fn, 'parameters') ?? fn.namedChildren.find((c) => c.type === 'parameters') ?? null;
 }
 
 /** Parameters, `var`/`const` statements and `for` variables of one function, in source order. */
@@ -190,20 +205,22 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
       return value;
     };
   };
-  const bindParameters = (params: SyntaxNode | null) => {
-    for (const p of params?.namedChildren ?? []) {
+  // Parameters of `scope` (the function itself, or a lambda inside it).
+  const bindParameters = (scope: SyntaxNode) => {
+    for (const p of parameterList(scope)?.namedChildren ?? []) {
       const ident = p.type === 'identifier' ? p : p.namedChildren.find((c) => c.type === 'identifier');
       if (!ident) continue;
       const declared = typeText(getChildByField(p, 'type'), source);
       const value = getChildByField(p, 'value');
       locals.push({
         name: getNodeText(ident, source),
-        at: fn.startIndex,
+        at: scope.startIndex,
+        end: scope.endIndex,
         type: once(() => (declared ? `{${declared}}` : value ? expressionType(value, ctx) : null) ?? '?'),
       });
     }
   };
-  bindParameters(getChildByField(fn, 'parameters'));
+  bindParameters(fn);
   const walk = (n: SyntaxNode) => {
     for (const child of n.namedChildren) {
       if (child.type === 'variable_statement' || child.type === 'const_statement') {
@@ -214,6 +231,7 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
           locals.push({
             name: getNodeText(nameNode, source),
             at: child.endIndex,
+            end: n.endIndex, // the rest of the enclosing block
             type: once(() => (declared ? `{${declared}}` : value ? expressionType(value, ctx) : null) ?? '?'),
           });
         }
@@ -225,6 +243,7 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
           locals.push({
             name: getNodeText(left, source),
             at: left.startIndex,
+            end: child.endIndex,
             type: once(() => {
               if (declared) return `{${declared}}`;
               const over = right ? expressionType(right, ctx) : null;
@@ -233,13 +252,7 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
           });
         }
       } else if (child.type === 'lambda') {
-        // A lambda's parameters shadow only inside it — bound from its start.
-        for (const p of getChildByField(child, 'parameters')?.namedChildren ?? []) {
-          const ident = p.type === 'identifier' ? p : p.namedChildren.find((c) => c.type === 'identifier');
-          if (!ident) continue;
-          const declared = typeText(getChildByField(p, 'type'), source);
-          locals.push({ name: getNodeText(ident, source), at: child.startIndex, type: () => (declared ? `{${declared}}` : '?') });
-        }
+        bindParameters(child);
       }
       walk(child);
     }
@@ -256,9 +269,10 @@ function identifierType(node: SyntaxNode, ctx: ExtractorContext): string {
   if (name === 'self' || name === 'super') return name;
   const fn = enclosingFunction(node);
   if (fn) {
+    const at = node.startIndex;
     let hit: LocalBinding | undefined;
     for (const local of functionLocals(fn, ctx)) {
-      if (local.name === name && local.at <= node.startIndex && (!hit || local.at >= hit.at)) hit = local;
+      if (local.name === name && local.at <= at && at < local.end && (!hit || local.at >= hit.at)) hit = local;
     }
     if (hit) return hit.type() ?? '?';
   }
@@ -411,15 +425,27 @@ function chainPrefixType(segments: SyntaxNode[], ctx: ExtractorContext): string 
  * resolver's call: `self.name` resolves only onto a declaration.
  */
 function claimStringSignalReference(node: SyntaxNode, ctx: ExtractorContext, receiver = 'self'): boolean {
-  const signalName = firstStringArgument(node, ctx.source);
-  if (signalName) addReference(ctx, node, `${receiver}.${signalName}`, 'references');
-  if (calleeName(node, ctx.source) === 'connect' || node.type === 'attribute_call') {
-    const handler = callArguments(node)[1];
-    const name = handler ? handlerName(handler, ctx) : null;
+  const args = callArguments(node);
+  // Only a literal first argument names the signal: `emit_signal(sig_var, "payload")` names none.
+  const signalName = args[0]?.type === 'string' ? extractString(args[0], ctx.source) : null;
+  if (!signalName) return true;
+  addReference(ctx, node, `${receiver}.${signalName}`, 'references');
+  const method = node.type === 'attribute_call'
+    ? getNodeText(node.namedChildren.find((c) => c.type === 'identifier') ?? node, ctx.source)
+    : calleeName(node, ctx.source);
+  if (method === 'connect') {
+    const name = args[1] ? handlerName(args[1], ctx) : null;
+    // Filed at the same position as the signal, which is how a connect site
+    // pairs each handler with its own signal (gdscript-signal-synthesizer).
     if (name) addReference(ctx, node, name, 'references');
   }
   return true;
 }
+
+/** Signal methods called on a signal (`sig.emit()`, `obj.sig.connect(h)`). */
+const SIGNAL_METHODS = new Set(['emit', 'connect', 'disconnect', 'is_connected']);
+/** Object methods taking a signal's name as a string (`obj.connect("sig", h)`). */
+const STRING_SIGNAL_METHODS = new Set(['connect', 'disconnect', 'emit_signal', 'is_connected']);
 
 /**
  * A member call chain inside a body: `model.add_wall(w)`,
@@ -437,30 +463,29 @@ function claimAttribute(node: SyntaxNode, ctx: ExtractorContext): boolean {
     const methodNode = seg.namedChildren.find((c) => c.type === 'identifier');
     const method = methodNode ? getNodeText(methodNode, source) : '';
     if (!method) return;
-    const prev = kids[index - 1];
+    const typed = !!receiver && !receiver.startsWith('?'); // not an untyped (Variant) receiver
+    const firstArg = callArguments(seg)[0];
+    // `obj.connect("sig", handler)` / `obj.emit_signal("sig")` — on `obj`.
+    if (STRING_SIGNAL_METHODS.has(method) && firstArg?.type === 'string') {
+      if (typed) claimStringSignalReference(seg, ctx, receiver!);
+      return;
+    }
     // `sig.emit(…)` / `obj.sig.connect(handler)` — the segment before names a
     // signal on the receiver before it (`self` for a bare one).
-    if ((method === 'emit' || method === 'connect' || method === 'disconnect' || method === 'is_connected') &&
-        prev?.type === 'identifier') {
-      const firstArg = callArguments(seg)[0];
-      if (method === 'connect' && firstArg?.type === 'string') {
-        // `obj.connect("sig", handler)` — Object.connect on `obj`.
-        if (receiver) claimStringSignalReference(seg, ctx, receiver);
-        return;
-      }
+    const prev = kids[index - 1];
+    if (SIGNAL_METHODS.has(method) && prev?.type === 'identifier') {
       const owner = index === 1 ? 'self' : chainPrefixType(kids.slice(0, index - 1), ctx);
-      if (owner) addReference(ctx, node, `${owner}.${getNodeText(prev, source)}`, 'references');
-      if (method === 'connect' && firstArg) {
-        const handler = handlerName(firstArg, ctx);
-        if (handler) addReference(ctx, node, handler, 'references');
+      // An untyped owner (`?`) still names the signal: the resolver falls back to
+      // the project's one signal of that name.
+      if (owner) {
+        addReference(ctx, seg, `${owner}.${getNodeText(prev, source)}`, 'references');
+        const handler = method === 'connect' && firstArg ? handlerName(firstArg, ctx) : null;
+        if (handler) addReference(ctx, seg, handler, 'references');
       }
-      return;
+      // Also filed as a call: a project method named `emit` (`out.emit(v)`
+      // on a typed `out`) is one; on a signal it resolves to nothing.
     }
-    if (method === 'connect' && callArguments(seg)[0]?.type === 'string') {
-      if (receiver) claimStringSignalReference(seg, ctx, receiver);
-      return;
-    }
-    if (!receiver || receiver.startsWith('?')) return; // an untyped (Variant) receiver
+    if (!typed) return;
     addReference(ctx, seg, `${receiver}.${method}`, 'calls');
   });
   return true;

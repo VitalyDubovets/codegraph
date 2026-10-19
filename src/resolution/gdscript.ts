@@ -27,8 +27,14 @@ type GdType =
   | { k: 'array'; elem: string; scope: Scope }
   /** `Dictionary[K, V]`. */
   | { k: 'dict'; key: string; value: string; scope: Scope }
-  /** A type the project does not declare (an engine class, a builtin). */
-  | { k: 'engine' }
+  /** A packed scene (`preload("res://x.tscn")`): `instantiate()` gives its root script's class. */
+  | { k: 'scene'; root: Node | null }
+  /**
+   * A type the project does not declare: an engine class or builtin. `name`
+   * is set when the code declared it by name (`var t: Timer`), unset for an
+   * engine call's result or an engine member.
+   */
+  | { k: 'engine'; name?: string }
   /** Unknown — no static type. */
   | null;
 
@@ -46,6 +52,15 @@ interface Expr {
 }
 
 const ENGINE: GdType = { k: 'engine' };
+const engineType = (name: string): GdType => ({ k: 'engine', name });
+
+/**
+ * Engine classes a script commonly extends, so a value declared as one may
+ * well be a project script carrying the signal (`other: Node` →
+ * `other.data_loaded`). A more specific engine type (`Timer`, `Tween`)
+ * holds the engine's own signals.
+ */
+const GENERIC_BASES = new Set(['Object', 'RefCounted', 'Resource', 'Node', 'Node2D', 'Node3D', 'CanvasItem', 'Control']);
 const MAX_DEPTH = 24;
 
 /** Array methods returning an element / the same array. */
@@ -58,6 +73,7 @@ const ARRAY_SELF_METHODS = new Set(['duplicate', 'filter', 'slice']);
 
 interface Memo {
   globalClasses: Map<string, Node | null>;
+  allGlobalClasses: Map<string, Node[]>;
   bases: Map<string, GdType>;
   memberTypes: Map<string, GdType>;
   godotRoots: Map<string, string>;
@@ -75,6 +91,7 @@ function memo(context: ResolutionContext): Memo {
   if (!m) {
     m = {
       globalClasses: new Map(),
+      allGlobalClasses: new Map(),
       bases: new Map(),
       memberTypes: new Map(),
       godotRoots: new Map(),
@@ -191,13 +208,24 @@ function classAt(filePath: string, line: number, context: ResolutionContext): No
   return best;
 }
 
-/** The project's one global class with this `class_name`, if exactly one script declares it. */
-function globalClass(name: string, context: ResolutionContext): Node | null {
+/**
+ * The global class with this `class_name` in the Godot project `fromFile`
+ * belongs to (a repository may hold several), if exactly one script there
+ * declares it.
+ */
+function globalClass(name: string, fromFile: string, context: ResolutionContext): Node | null {
   const m = memo(context);
-  if (m.globalClasses.has(name)) return m.globalClasses.get(name)!;
-  const hits = context.getNodesByName(name).filter((n) => isScriptClass(n) && n.isExported);
+  const root = godotRoot(fromFile, context);
+  const key = `${root}|${name}`;
+  if (m.globalClasses.has(key)) return m.globalClasses.get(key)!;
+  let all = m.allGlobalClasses.get(name);
+  if (!all) {
+    all = context.getNodesByName(name).filter((n) => isScriptClass(n) && n.isExported);
+    m.allGlobalClasses.set(name, all);
+  }
+  const hits = all.filter((n) => godotRoot(n.filePath, context) === root);
   const found = hits.length === 1 ? hits[0]! : null;
-  m.globalClasses.set(name, found);
+  m.globalClasses.set(key, found);
   return found;
 }
 
@@ -355,7 +383,8 @@ function member(cls: Node, name: string, kinds: ReadonlySet<string>, context: Re
 const METHOD = new Set(['method', 'function']);
 const VALUE = new Set(['property', 'constant']);
 const INNER = new Set(['class']);
-const ANY_MEMBER = new Set(['method', 'function', 'field', 'property', 'constant']);
+/** What a `references` ref names: a signal (a `field`) or a handler method. */
+const SIGNAL_OR_HANDLER = new Set(['method', 'function', 'field']);
 
 /** The type a property / constant holds, from the expression the extractor stored. */
 function valueType(value: Node, owner: Node, context: ResolutionContext, depth: number): GdType {
@@ -390,7 +419,7 @@ function scopeTypeName(name: string, scope: Scope, context: ResolutionContext, d
       if (constant) return valueType(constant, k, context, depth);
     }
   }
-  const global = globalClass(name, context);
+  const global = globalClass(name, scope.file, context);
   return global ? { k: 'class', node: global } : null;
 }
 const CONSTANT = new Set(['constant']);
@@ -400,7 +429,12 @@ function typeNamed(written: string, scope: Scope, context: ResolutionContext, de
   if (depth > MAX_DEPTH) return null;
   const text = written.trim().replace(/^["']|["']$/g, '');
   if (!text) return null;
-  if (text.includes('://') || /\.(gd|tscn)$/.test(text)) {
+  if (text.includes('://') || /\.(gd|tscn|scn)$/.test(text)) {
+    if (/\.t?scn$/.test(text)) {
+      const scene = projectPath(text, scope.file, context);
+      const script = scene ? sceneRootScript(scene, context) : null;
+      return { k: 'scene', root: script ? scriptClassOfFile(script, context) : null };
+    }
     const cls = scriptAt(text, scope.file, context);
     return cls ? { k: 'class', node: cls } : null;
   }
@@ -409,11 +443,11 @@ function typeNamed(written: string, scope: Scope, context: ResolutionContext, de
     const args = splitTopLevel(generic[2]!);
     if (generic[1] === 'Array' && args.length === 1) return { k: 'array', elem: args[0]!, scope };
     if (generic[1] === 'Dictionary' && args.length === 2) return { k: 'dict', key: args[0]!, value: args[1]!, scope };
-    return ENGINE;
+    return engineType(generic[1]!);
   }
   const parts = text.split('.');
   let t = scopeTypeName(parts[0]!, scope, context, depth);
-  if (!t) return parts.length === 1 && /^[A-Za-z_]\w*$/.test(text) ? ENGINE : null;
+  if (!t) return parts.length === 1 && /^[A-Za-z_]\w*$/.test(text) ? engineType(text) : null;
   for (const part of parts.slice(1)) {
     if (t?.k !== 'class') return t === null ? null : ENGINE;
     t = staticMember(t.node, part, context, depth);
@@ -502,6 +536,8 @@ function applyStep(t: NonNullable<GdType>, step: Step, context: ResolutionContex
   switch (t.k) {
     case 'engine':
       return ENGINE;
+    case 'scene':
+      return step.op === 'call' && step.name === 'instantiate' && t.root ? { k: 'class', node: t.root } : ENGINE;
     case 'array': {
       const elem = () => typeNamed(t.elem, t.scope, context, depth + 1);
       if (step.op === 'index' || step.op === 'iter') return elem();
@@ -605,11 +641,13 @@ export function matchGdscriptRef(ref: UnresolvedRef, context: ResolutionContext)
 
   // references: a signal (`obj.sig.connect`), a handler (`self._on_x`).
   if (t?.k === 'class') {
-    const hit = member(t.node, split.member, ANY_MEMBER, context);
+    const hit = member(t.node, split.member, SIGNAL_OR_HANDLER, context);
     return hit ? resolved(ref, hit.node) : null;
   }
-  // A signal on a receiver typed as an engine base (`other: Node`) or not
-  // typed at all: the project's one signal of that name, if there is one.
+  // A signal on a receiver typed as a generic engine base (`other: Node`) or
+  // not typed at all: the project's one signal of that name, if there is one.
+  // A specific engine type (`t: Timer`, `create_tween()`) has its own signals.
+  if (t && !(t.k === 'engine' && t.name && GENERIC_BASES.has(t.name))) return null;
   const signals = context.getNodesByName(split.member).filter((n) => n.kind === 'field' && n.language === 'gdscript');
   return signals.length === 1 ? resolved(ref, signals[0]!, { confidence: 0.7, resolvedBy: 'exact-match' }) : null;
 }
