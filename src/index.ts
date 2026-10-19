@@ -1204,6 +1204,16 @@ export class CodeGraph {
           }
         }
 
+        // GDScript calls resolve through types other files declare, which the
+        // by-name rebind above cannot track: re-open them when a Godot file moved.
+        if (process.env.CODEGRAPH_NO_REBIND !== '1') {
+          this.orchestrator.reopenGdscriptResolution(
+            result.changedFilePaths ?? [],
+            result.removedFilePaths ?? [],
+            result.definitionDelta ?? []
+          );
+        }
+
         // The same for a route whose answer is read from a module: one that
         // renders `const Docs = lazy(() => import('./pages/Docs'))` binds to
         // the component the module exports, so it moves when the module is

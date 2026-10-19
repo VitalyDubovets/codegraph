@@ -156,6 +156,61 @@ interface LocalBinding {
   type: () => string | null;
 }
 
+/**
+ * Per file: the right-hand sides assigned to each plain name (`x = …` /
+ * `self.x = …`). A variable declared without a type is static only while
+ * every assignment agrees with its initializer — `var state = Idle.new()`
+ * that later becomes `Run.new()` is a Variant.
+ */
+let assignmentsFile = '';
+let assignmentsCache: Map<string, SyntaxNode[]> | null = null;
+
+function assignmentsTo(name: string, from: SyntaxNode, ctx: ExtractorContext): SyntaxNode[] {
+  if (assignmentsFile !== ctx.filePath || !assignmentsCache) {
+    assignmentsFile = ctx.filePath;
+    assignmentsCache = new Map();
+    let root = from;
+    while (root.parent) root = root.parent;
+    const stack: SyntaxNode[] = [root];
+    while (stack.length) {
+      const n = stack.pop()!;
+      if (n.type === 'assignment') {
+        const left = getChildByField(n, 'left');
+        const right = getChildByField(n, 'right');
+        let target = '';
+        if (left?.type === 'identifier') target = getNodeText(left, ctx.source);
+        else if (left?.type === 'attribute' && left.namedChildren.length === 2 &&
+          left.namedChildren[0]!.type === 'identifier' && getNodeText(left.namedChildren[0]!, ctx.source) === 'self' &&
+          left.namedChildren[1]!.type === 'identifier') target = getNodeText(left.namedChildren[1]!, ctx.source);
+        if (target && right) {
+          const list = assignmentsCache.get(target) ?? [];
+          list.push(right);
+          assignmentsCache.set(target, list);
+        }
+      }
+      for (const c of n.namedChildren) stack.push(c);
+    }
+  }
+  return assignmentsCache.get(name) ?? [];
+}
+
+/**
+ * The type an untyped `var name = value` keeps: its initializer's, unless an
+ * assignment in [from, to) gives it something else (`?` then).
+ */
+function untypedType(name: string, value: SyntaxNode, ctx: ExtractorContext, from: number, to: number): string | null {
+  const initial = expressionType(value, ctx);
+  if (!initial || initial === '?') return initial;
+  // `Wall.new()` and `{Wall}` (`x as Wall`) are the same type.
+  const norm = (t: string | null) => t?.replace(/\.new\(\)$/, '').replace(/^\{([^}]*)\}$/, '$1');
+  for (const rhs of assignmentsTo(name, value, ctx)) {
+    if (rhs.startIndex < from || rhs.startIndex >= to) continue;
+    if (rhs.type === 'null' || getNodeText(rhs, ctx.source) === 'null') continue;
+    if (norm(expressionType(rhs, ctx)) !== norm(initial)) return '?';
+  }
+  return initial;
+}
+
 /** Per-file memo of each function's locals, keyed by the function's start offset. */
 let localsFile = '';
 let localsCache = new Map<number, LocalBinding[]>();
@@ -228,11 +283,14 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
         if (nameNode) {
           const declared = typeText(getChildByField(child, 'type'), source);
           const value = getChildByField(child, 'value');
+          const name = getNodeText(nameNode, source);
+          const at = child.endIndex;
+          const end = n.endIndex; // the rest of the enclosing block
           locals.push({
-            name: getNodeText(nameNode, source),
-            at: child.endIndex,
-            end: n.endIndex, // the rest of the enclosing block
-            type: once(() => (declared ? `{${declared}}` : value ? expressionType(value, ctx) : null) ?? '?'),
+            name,
+            at,
+            end,
+            type: once(() => (declared ? `{${declared}}` : value ? untypedType(name, value, ctx, at, end) : null) ?? '?'),
           });
         }
       } else if (child.type === 'for_statement') {
@@ -326,6 +384,9 @@ function expressionType(node: SyntaxNode, ctx: ExtractorContext, depth = 0): str
  * Walk an `attribute` chain (`a.b().c[0].d`) left to right: the receiver
  * expression each segment is applied to, and the chain's own type.
  */
+/** Links of one attribute chain whose receivers are typed. */
+const MAX_CHAIN = 32;
+
 function attributeChain(
   node: SyntaxNode,
   ctx: ExtractorContext,
@@ -337,6 +398,7 @@ function attributeChain(
   let type = head ? expressionType(head, ctx, depth + 1) : null;
   for (let i = 1; i < kids.length; i++) {
     const seg = kids[i]!;
+    if (i > MAX_CHAIN) type = null; // past this, receivers are not typed (each would be O(chain))
     visit?.(seg, type, i);
     const nameNode = seg.type === 'identifier' ? seg : seg.namedChildren.find((c) => c.type === 'identifier');
     const name = nameNode ? getNodeText(nameNode, ctx.source) : '';
@@ -475,9 +537,7 @@ function claimAttribute(node: SyntaxNode, ctx: ExtractorContext): boolean {
     const prev = kids[index - 1];
     if (SIGNAL_METHODS.has(method) && prev?.type === 'identifier') {
       const owner = index === 1 ? 'self' : chainPrefixType(kids.slice(0, index - 1), ctx);
-      // An untyped owner (`?`) still names the signal: the resolver falls back to
-      // the project's one signal of that name.
-      if (owner) {
+      if (owner && !owner.startsWith('?')) {
         addReference(ctx, seg, `${owner}.${getNodeText(prev, source)}`, 'references');
         const handler = method === 'connect' && firstArg ? handlerName(firstArg, ctx) : null;
         if (handler) addReference(ctx, seg, handler, 'references');
@@ -531,8 +591,13 @@ function claimGdscriptCall(node: SyntaxNode, ctx: ExtractorContext): boolean {
     return true; // claimed either way: no bare `get_node` call ref
   }
   if (callee === 'super') {
-    // `super(…)` in `_init` runs the base constructor.
-    addReference(ctx, node, 'super._init', 'calls');
+    // `super(…)` runs the base's version of the method it is written in
+    // (`_init` for a constructor).
+    let fn: SyntaxNode | null = node.parent;
+    while (fn && fn.type !== 'function_definition' && fn.type !== 'constructor_definition' && fn.type !== 'source') fn = fn.parent;
+    const nameNode = fn?.type === 'function_definition' ? getChildByField(fn, 'name') : null;
+    const method = fn?.type === 'constructor_definition' ? '_init' : nameNode ? getNodeText(nameNode, ctx.source) : '';
+    if (method) addReference(ctx, node, `super.${method}`, 'calls');
     return true;
   }
   if (callee === 'Callable') {
@@ -550,6 +615,15 @@ function claimGdscriptCall(node: SyntaxNode, ctx: ExtractorContext): boolean {
 /** The base a script or inner class extends, as written: `Shape`, `Outer.Inner` or `res://x.gd`. */
 function extendsTarget(stmt: SyntaxNode | null | undefined, source: string): string | null {
   if (!stmt) return null;
+  // `extends "res://outer.gd".Inner` — a class inside the script at a path,
+  // kept quoted so the path's own dots stay apart from the member names.
+  const pathMember = findDescendant(stmt, 'attribute');
+  if (pathMember?.namedChildren[0]?.type === 'string') {
+    const [head, ...rest] = pathMember.namedChildren;
+    const written = extractString(head!, source);
+    const names = rest.map((c) => getNodeText(c, source));
+    if (written && names.every((n) => /^[\p{L}_][\p{L}\p{N}_]*$/u.test(n))) return `"${written}".${names.join('.')}`;
+  }
   const str = findDescendant(stmt, 'string') ?? (stmt.namedChildren.find((c) => c.type === 'string') || null);
   if (str) return extractString(str, source);
   const type = stmt.namedChildren.find((c) => c.type === 'type') ?? getChildByField(stmt, 'type');
@@ -595,7 +669,14 @@ function extractMember(node: SyntaxNode, ctx: ExtractorContext): void {
   if (!nameNode) return;
   const declared = typeText(getChildByField(node, 'type'), source);
   const value = getChildByField(node, 'value');
-  const type = declared ? `{${declared}}` : value ? expressionType(value, ctx) : null;
+  // An untyped member reassigned elsewhere in the script to another type is a Variant.
+  const type = declared
+    ? `{${declared}}`
+    : value
+      ? node.type === 'const_statement'
+        ? expressionType(value, ctx)
+        : untypedType(getNodeText(nameNode, source), value, ctx, 0, Number.MAX_SAFE_INTEGER)
+      : null;
   const annotations = node.namedChildren
     .filter((c) => c.type === 'annotations')
     .flatMap((a) => a.namedChildren)
@@ -661,6 +742,7 @@ export const gdscriptExtractor: LanguageExtractor = {
     // The script itself: one class spanning the file.
     if (node.type === 'source') {
       localsFile = '';
+      assignmentsFile = '';
       const classNameStmt = node.namedChildren.find((c) => c.type === 'class_name_statement');
       const nameNode = classNameStmt ? getChildByField(classNameStmt, 'name') : null;
       const globalName = nameNode ? getNodeText(nameNode, source) : '';

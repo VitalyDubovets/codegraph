@@ -4397,6 +4397,68 @@ export class QueryBuilder {
     }));
   }
 
+/**
+   * Every resolution edge out of a GDScript node (not `contains`, not
+   * synthesized), with what a resurrection needs — see
+   * ExtractionOrchestrator.reopenGdscriptResolution.
+   */
+  getGdscriptResolutionEdges(): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    const rows = this.db
+      .prepare(
+        `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
+           FROM edges e
+           JOIN nodes src ON src.id = e.source
+          WHERE src.language = 'gdscript'
+            AND e.kind IN ('calls', 'references', 'instantiates', 'extends', 'implements')
+            AND (e.provenance IS NULL OR e.provenance != 'heuristic')
+          ORDER BY e.id`
+      )
+      .all() as Array<EdgeRow & { source_file_path: string; source_language: Language }>;
+    return rows.map((row) => ({
+      ...rowToEdge(row),
+      edgeId: row.id,
+      sourceFilePath: row.source_file_path,
+      sourceLanguage: row.source_language,
+    }));
+  }
+
+  /**
+   * Whether the GDScript files a sync re-extracted declare different types
+   * than before: compared through the `gdscript_types` digest
+   * (class `extends`, member and return types) stored per file in
+   * project_metadata, refreshed here.
+   */
+  gdscriptTypesChanged(filePaths: string[]): boolean {
+    let changed = false;
+    for (const filePath of filePaths) {
+      const rows = this.db
+        .prepare(
+          `SELECT kind, qualified_name, signature, return_type FROM nodes
+            WHERE file_path = ? AND language = 'gdscript'
+              AND kind IN ('class', 'method', 'property', 'constant', 'field')
+            ORDER BY qualified_name, kind`
+        )
+        .all(filePath) as Array<{ kind: string; qualified_name: string; signature: string | null; return_type: string | null }>;
+      const digest = rows
+        .map((r) => `${r.kind}|${r.qualified_name}|${r.kind === 'class' ? r.signature ?? '' : ''}|${r.return_type ?? ''}`)
+        .join('\n');
+      const key = `gdscript_types:${filePath}`;
+      const before = this.db.prepare('SELECT value FROM project_metadata WHERE key = ?').get(key) as { value: string } | undefined;
+      if (before?.value !== digest) {
+        changed = true;
+        this.db.prepare('INSERT OR REPLACE INTO project_metadata (key, value, updated_at) VALUES (?, ?, ?)').run(key, digest, Date.now());
+      }
+    }
+    return changed;
+  }
+
+  /** Put every failed reference of a language back to pending; returns how many. */
+  retryFailedRefsOfLanguage(language: Language): number {
+    return this.db
+      .prepare("UPDATE unresolved_refs SET status = 'pending' WHERE language = ? AND status = 'failed'")
+      .run(language).changes;
+  }
+
   /** Delete edges by primary key — the rebind pass's half of a re-resolution. */
   deleteEdgesByIds(edgeIds: number[]): number {
     if (edgeIds.length === 0) return 0;

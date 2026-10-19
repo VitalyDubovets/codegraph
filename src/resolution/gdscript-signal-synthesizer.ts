@@ -14,10 +14,11 @@ import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
 import type { MaybeYield } from './cooperative-yield';
 
-const EMIT_RE = /\b(?:emit|emit_signal)\s*\(/;
-const CONNECT_RE = /\bconnect\s*\(/;
+// Read at the reference's own position: the `emit(` / `connect(` call it was filed for.
+const EMIT_RE = /^(?:emit|emit_signal)\s*\(/;
+const CONNECT_RE = /^connect\s*\(/;
 /** Handlers linked per emitter of one signal. */
-const FANOUT_CAP = 64;
+const FANOUT_CAP = 512;
 
 export async function gdscriptSignalEdges(q: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {
   const edges: Edge[] = [];
@@ -35,7 +36,7 @@ export async function gdscriptSignalEdges(q: QueryBuilder, ctx: ResolutionContex
     for (const e of incoming) {
       const source = ctx.getNodeById?.(e.source);
       if (!source || e.line === undefined) continue;
-      const text = lineOf(source, e.line);
+      const text = lineOf(source, e.line).slice(e.column ?? 0);
       if (EMIT_RE.test(text) && (source.kind === 'method' || source.kind === 'function') && !emitters.has(source.id)) {
         emitters.set(source.id, { node: source, line: e.line });
       }

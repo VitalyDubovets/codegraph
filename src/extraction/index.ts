@@ -164,6 +164,9 @@ export interface SyncResult {
    * nothing downstream.
    */
   definitionDelta?: string[];
+
+  /** Project-relative paths of files this sync removed from the index. */
+  removedFilePaths?: string[];
 }
 
 /**
@@ -3214,6 +3217,45 @@ export class ExtractionOrchestrator {
    *
    * Returns the number of references resurrected.
    */
+/**
+   * GDScript re-resolution after a sync touched a Godot file (CG-33's
+   * convergence, for receiver types). A GDScript call resolves through types
+   * declared in OTHER files — a member's `: T`, a method's `-> T`, a
+   * `class_name`, an `extends`, an autoload in project.godot, a scene's root
+   * script — none of which is a name the call itself carries, so the
+   * by-name rebind above cannot see which edges moved. Instead every stamped
+   * resolution edge out of GDScript in an untouched file is put back as its
+   * reference, and every failed GDScript reference is retried (a `X.new` is
+   * parked under `new`, which no new definition is ever named). The sync's
+   * sweep then resolves them against the post-sync graph, as a full index
+   * would. Godot projects are small next to the repos the by-name pass is
+   * tuned for, and a body-only edit to a script is skipped.
+   *
+   * Returns the number of references re-opened.
+   */
+  reopenGdscriptResolution(changedFilePaths: string[], removedFilePaths: string[], definitionDelta: string[]): number {
+    const godot = (f: string) => /\.(?:gd|tscn|tres|godot)$/.test(f);
+    const touched = [...changedFilePaths, ...removedFilePaths].filter(godot);
+    if (touched.length === 0) return 0;
+    // A body-only edit to a script changes no type another file reads — but a
+    // scene, a resource or project.godot is read whole (autoloads, root scripts).
+    const scriptsOnly = touched.every((f) => f.endsWith('.gd'));
+    if (scriptsOnly && removedFilePaths.length === 0 && definitionDelta.length === 0 &&
+        !this.queries.gdscriptTypesChanged(changedFilePaths.filter(godot))) return 0;
+    const alreadyFresh = new Set(changedFilePaths);
+    const edgeIds: number[] = [];
+    const refs: UnresolvedReference[] = [];
+    for (const e of this.queries.getGdscriptResolutionEdges()) {
+      if (alreadyFresh.has(e.sourceFilePath)) continue;
+      const ref = resurrectRefFromDroppedEdge(e);
+      if (!ref) continue;
+      edgeIds.push(e.edgeId);
+      refs.push(ref);
+    }
+    if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
+    return refs.length + this.queries.retryFailedRefsOfLanguage('gdscript');
+  }
+
   resurrectStaleResolutionEdges(definitionDelta: string[], changedFilePaths: string[], countedUpToEdgeId?: number): number {
     if (definitionDelta.length === 0) return 0;
     const alreadyFresh = new Set(changedFilePaths);
@@ -3277,6 +3319,7 @@ export class ExtractionOrchestrator {
     let nodesUpdated = 0;
     const changedFilePaths: string[] = [];
     const addedFilePaths: string[] = [];
+    const removedFilePaths: string[] = [];
     // `file\0name` definition pairs for the files this sync touches, sampled
     // BEFORE their nodes are replaced/deleted. Compared against the post-store
     // pairs below to derive `definitionDelta` (CG-33).
@@ -3386,6 +3429,7 @@ export class ExtractionOrchestrator {
       }
       onFileChange?.(tracked.path);
       this.queries.deleteFile(tracked.path);
+      removedFilePaths.push(tracked.path);
       filesRemoved++;
     };
     const removed: FileRecord[] = [];
@@ -3546,6 +3590,7 @@ export class ExtractionOrchestrator {
       ...(addedFilePaths.length > 0 ? { addedFilePaths } : {}),
       ...(failedFilePaths.length > 0 ? { failedFilePaths } : {}),
       definitionDelta: definitionDelta.length > 0 ? definitionDelta : undefined,
+      ...(removedFilePaths.length > 0 ? { removedFilePaths } : {}),
     };
   }
 

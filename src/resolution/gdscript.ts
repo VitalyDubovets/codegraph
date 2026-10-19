@@ -52,6 +52,9 @@ interface Expr {
 }
 
 const ENGINE: GdType = { k: 'engine' };
+/** A GDScript identifier (Unicode letters allowed), at the start of a string / as a whole string. */
+const IDENT = /^[\p{L}_][\p{L}\p{N}_]*/u;
+const IDENT_ONLY = /^[\p{L}_][\p{L}\p{N}_]*$/u;
 const engineType = (name: string): GdType => ({ k: 'engine', name });
 
 /**
@@ -60,7 +63,9 @@ const engineType = (name: string): GdType => ({ k: 'engine', name });
  * `other.data_loaded`). A more specific engine type (`Timer`, `Tween`)
  * holds the engine's own signals.
  */
-const GENERIC_BASES = new Set(['Object', 'RefCounted', 'Resource', 'Node', 'Node2D', 'Node3D', 'CanvasItem', 'Control']);
+const GENERIC_BASES = new Set(['Object', 'Node', 'RefCounted']);
+/** Engine roots a `Node`-typed value can never hold. */
+const NON_NODE_ROOTS = new Set(['Object', 'RefCounted', 'Resource']);
 const MAX_DEPTH = 24;
 
 /** Array methods returning an element / the same array. */
@@ -127,7 +132,7 @@ export function parseGdExpr(text: string): Expr | null {
     atom = { kind: 'unknown', text: '?' };
     i = 1;
   } else {
-    const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text);
+    const m = IDENT.exec(text);
     if (!m) return null;
     i = m[0].length;
     if (text.startsWith('()', i)) {
@@ -146,7 +151,7 @@ export function parseGdExpr(text: string): Expr | null {
       steps.push({ op: 'index' });
       i += 2;
     } else if (text[i] === '.') {
-      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(i + 1));
+      const m = IDENT.exec(text.slice(i + 1));
       if (!m) return null;
       i += 1 + m[0].length;
       if (text.startsWith('()', i)) {
@@ -314,7 +319,9 @@ function autoloads(fromFile: string, context: ResolutionContext): Map<string, st
         continue;
       }
       if (!inAutoload) continue;
-      const entry = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"\*?([^"]+)"/.exec(line);
+      // `Name="*res://…"` — the `*` makes it a global singleton; without it the
+      // node is loaded but not reachable by name.
+      const entry = /^\s*([\p{L}_][\p{L}\p{N}_]*)\s*=\s*"\*([^"]+)"/u.exec(line);
       if (entry) map.set(entry[1]!, entry[2]!);
     }
   }
@@ -417,16 +424,28 @@ function scopeTypeName(name: string, scope: Scope, context: ResolutionContext, d
       if (inner) return { k: 'class', node: inner };
       const constant = ownMember(k, name, CONSTANT, context);
       if (constant) return valueType(constant, k, context, depth);
+      // `enum Door { … }` — an int, whatever global class shares its name.
+      if (ownMember(k, name, ENUM, context)) return engineType('int');
     }
   }
   const global = globalClass(name, scope.file, context);
   return global ? { k: 'class', node: global } : null;
 }
 const CONSTANT = new Set(['constant']);
+const ENUM = new Set(['enum']);
 
 /** A type as written in an annotation: `Wall`, `Outer.Inner`, `Array[Wall]`, `res://x.gd`. */
 function typeNamed(written: string, scope: Scope, context: ResolutionContext, depth: number): GdType {
   if (depth > MAX_DEPTH) return null;
+  const quotedPath = /^"([^"]+)"((?:\.[\p{L}_][\p{L}\p{N}_]*)+)$/u.exec(written.trim());
+  if (quotedPath) {
+    let t = typeNamed(quotedPath[1]!, scope, context, depth + 1);
+    for (const part of quotedPath[2]!.slice(1).split('.')) {
+      if (t?.k !== 'class') return t === null ? null : ENGINE;
+      t = staticMember(t.node, part, context, depth);
+    }
+    return t;
+  }
   const text = written.trim().replace(/^["']|["']$/g, '');
   if (!text) return null;
   if (text.includes('://') || /\.(gd|tscn|scn)$/.test(text)) {
@@ -438,7 +457,7 @@ function typeNamed(written: string, scope: Scope, context: ResolutionContext, de
     const cls = scriptAt(text, scope.file, context);
     return cls ? { k: 'class', node: cls } : null;
   }
-  const generic = /^([A-Za-z_]\w*)\[(.*)\]$/.exec(text);
+  const generic = /^([\p{L}_][\p{L}\p{N}_]*)\[(.*)\]$/u.exec(text);
   if (generic) {
     const args = splitTopLevel(generic[2]!);
     if (generic[1] === 'Array' && args.length === 1) return { k: 'array', elem: args[0]!, scope };
@@ -447,7 +466,7 @@ function typeNamed(written: string, scope: Scope, context: ResolutionContext, de
   }
   const parts = text.split('.');
   let t = scopeTypeName(parts[0]!, scope, context, depth);
-  if (!t) return parts.length === 1 && /^[A-Za-z_]\w*$/.test(text) ? engineType(text) : null;
+  if (!t) return parts.length === 1 && IDENT_ONLY.test(text) ? engineType(text) : null;
   for (const part of parts.slice(1)) {
     if (t?.k !== 'class') return t === null ? null : ENGINE;
     t = staticMember(t.node, part, context, depth);
@@ -491,7 +510,10 @@ function splitTopLevel(text: string): string[] {
 function nameType(name: string, scope: Scope, context: ResolutionContext, depth: number): GdType {
   for (let c = scope.cls; c; c = outerClass(c, context)) {
     const value = member(c, name, VALUE, context);
-    if (value) return valueType(value.node, value.owner, context, depth);
+    // An inner class sees an outer class's constants and static vars, not its instance.
+    if (value && (c === scope.cls || value.node.kind === 'constant' || value.node.isStatic)) {
+      return valueType(value.node, value.owner, context, depth);
+    }
   }
   const type = scopeTypeName(name, scope, context, depth);
   if (type) return type;
@@ -506,9 +528,18 @@ function nameType(name: string, scope: Scope, context: ResolutionContext, depth:
 function bareMethod(name: string, scope: Scope, context: ResolutionContext): { node: Node; owner: Node } | null {
   for (let c = scope.cls; c; c = outerClass(c, context)) {
     const hit = member(c, name, METHOD, context);
-    if (hit) return hit;
+    // An outer class's instance methods are out of an inner class's reach.
+    if (hit && (c === scope.cls || hit.node.isStatic)) return hit;
   }
   return null;
+}
+
+/** The engine class a project class's `extends` chain ends on (`RefCounted` when unstated). */
+function engineRoot(cls: Node, context: ResolutionContext): string {
+  let last = cls;
+  for (const k of chain(cls, context)) last = k;
+  const written = /^extends\s+(.+)$/.exec(last.signature ?? '')?.[1]?.trim();
+  return written && IDENT_ONLY.test(written) ? written : 'RefCounted';
 }
 
 function evalExpr(expr: Expr, scope: Scope, context: ResolutionContext, depth: number): GdType {
@@ -615,7 +646,7 @@ export function matchGdscriptRef(ref: UnresolvedRef, context: ResolutionContext)
   // A bare call: GDScript has no free functions, so it is a method of the
   // enclosing class (or one it extends), a static one of an outer class — or
   // an engine/global builtin (`print`, `str`, `get_tree`).
-  if (ref.referenceKind === 'calls' && /^[A-Za-z_]\w*$/.test(name)) {
+  if (ref.referenceKind === 'calls' && IDENT_ONLY.test(name)) {
     const method = bareMethod(name, scope, context);
     return method ? resolved(ref, method.node, { resolvedBy: 'exact-match' }) : null;
   }
@@ -647,7 +678,14 @@ export function matchGdscriptRef(ref: UnresolvedRef, context: ResolutionContext)
   // A signal on a receiver typed as a generic engine base (`other: Node`) or
   // not typed at all: the project's one signal of that name, if there is one.
   // A specific engine type (`t: Timer`, `create_tween()`) has its own signals.
-  if (t && !(t.k === 'engine' && t.name && GENERIC_BASES.has(t.name))) return null;
-  const signals = context.getNodesByName(split.member).filter((n) => n.kind === 'field' && n.language === 'gdscript');
+  if (t?.k !== 'engine' || !t.name || !GENERIC_BASES.has(t.name)) return null;
+  const declared = t.name;
+  const signals = context.getNodesByName(split.member).filter((n) => {
+    if (n.kind !== 'field' || n.language !== 'gdscript') return false;
+    const owner = classAt(n.filePath, n.startLine, context);
+    const root = owner ? engineRoot(owner, context) : 'RefCounted';
+    // A value declared as `Node` holds a node, so its signal is a node script's.
+    return declared === 'Object' || root === declared || (declared === 'Node' && !NON_NODE_ROOTS.has(root));
+  });
   return signals.length === 1 ? resolved(ref, signals[0]!, { confidence: 0.7, resolvedBy: 'exact-match' }) : null;
 }
