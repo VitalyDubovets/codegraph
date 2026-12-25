@@ -271,10 +271,11 @@ function projectPath(written: string, fromFile: string, context: ResolutionConte
   return path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), written));
 }
 
-/** The script a scene's root node runs, from the `.tscn` text. */
+/** The script a scene's root node runs, from the `.tscn` text: its own, or that of the scene it instances. */
 function sceneRootScript(scenePath: string, context: ResolutionContext): string | null {
   const m = memo(context);
   if (m.sceneScripts.has(scenePath)) return m.sceneScripts.get(scenePath)!;
+  m.sceneScripts.set(scenePath, null); // cycle guard
   let result: string | null = null;
   const text = context.readFile(scenePath);
   if (text) {
@@ -285,10 +286,13 @@ function sceneRootScript(scenePath: string, context: ResolutionContext): string 
       const id = /\bid="?([^"\s\]]+)"?/.exec(attrs)?.[1];
       if (p && id) resources.set(id, p);
     }
-    const root = /^\[node\b(?![^\]]*\bparent=)[^\]]*\]([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(text);
-    const id = root && /^\s*script\s*=\s*ExtResource\(\s*"?([^")\s]+)"?\s*\)/m.exec(root[1]!)?.[1];
-    const script = id ? resources.get(id) : undefined;
-    if (script) result = projectPath(script, scenePath, context);
+    const root = /^(\[node\b(?!.*\bparent=).*\])[ \t]*\r?$([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(text);
+    const own = root && /^\s*script\s*=(.*)$/m.exec(root[2]!)?.[1];
+    const from = own ?? (root && /\binstance=(.*)/.exec(root[1]!)?.[1]);
+    const id = from && /^\s*ExtResource\(\s*"?([^")\s]+)"?\s*\)/.exec(from)?.[1];
+    const written = id ? resources.get(id) : undefined;
+    const file = written ? projectPath(written, scenePath, context) : null;
+    result = file?.endsWith('.tscn') ? sceneRootScript(file, context) : file;
   }
   m.sceneScripts.set(scenePath, result);
   return result;
@@ -626,8 +630,15 @@ function splitMember(name: string): { receiver: Expr; member: string } | null {
  * (imports, node paths into scenes, …).
  */
 export function matchGdscriptRef(ref: UnresolvedRef, context: ResolutionContext): ResolvedRef | null | undefined {
-  if (ref.language !== 'gdscript') return undefined;
   const name = ref.referenceName;
+  if (ref.language === 'godot_resource' && ref.referenceKind === 'calls') {
+    // A scene's `[connection]`: `<script or scene on the to node>::<handler>`.
+    const at = name.lastIndexOf('::');
+    const cls = at > 0 ? scriptAt(name.slice(0, at), ref.filePath, context) : null;
+    const handler = cls && member(cls, name.slice(at + 2), METHOD, context);
+    return handler ? resolved(ref, handler.node) : null;
+  }
+  if (ref.language !== 'gdscript') return undefined;
 
   if (ref.referenceKind === 'extends') {
     const from = context.getNodeById?.(ref.fromNodeId);

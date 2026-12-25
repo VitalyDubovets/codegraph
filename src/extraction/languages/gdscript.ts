@@ -52,6 +52,19 @@ function extractString(node: SyntaxNode, source: string): string | null {
   return text.replace(/^["']|["']$/g, '') || null;
 }
 
+/** A literal naming something: `"x"`, or the StringName `&"x"`, which names what its string does. */
+function nameLiteral(node: SyntaxNode | null | undefined, source: string): string | null {
+  if (node?.type === 'string') return extractString(node, source);
+  return node?.type === 'string_name' ? getNodeText(node, source).trim().replace(/^&\s*["']|["']$/g, '') || null : null;
+}
+
+/** The path a `get_node(…)` call names: `"A/B"`, `&"A"` or the NodePath `^"A/B"`. */
+function nodePathArgument(node: SyntaxNode, source: string): string | null {
+  const arg = callArguments(node)[0];
+  if (arg?.type === 'node_path') return getNodeText(arg, source).trim().replace(/^\^\s*["']|["']$/g, '') || null;
+  return nameLiteral(arg, source) ?? firstStringArgument(node, source);
+}
+
 /** The callee of a GDScript `call` node — the grammar carries no `name` field. */
 function calleeName(node: SyntaxNode, source: string): string {
   const callee = node.namedChildren.find((c) => c.type === 'identifier');
@@ -445,7 +458,7 @@ function handlerName(arg: SyntaxNode, ctx: ExtractorContext): string | null {
   if (arg.type === 'call' && calleeName(arg, source) === 'Callable') {
     const args = callArguments(arg);
     const target = args[0];
-    const method = args[1]?.type === 'string' ? extractString(args[1], source) : null;
+    const method = nameLiteral(args[1], source);
     const receiver = target ? expressionType(target, ctx) : null;
     return receiver && method ? `${receiver}.${method}` : null;
   }
@@ -500,7 +513,7 @@ function chainPrefixType(segments: SyntaxNode[], ctx: ExtractorContext): string 
 function claimStringSignalReference(node: SyntaxNode, ctx: ExtractorContext, receiver = 'self'): boolean {
   const args = callArguments(node);
   // Only a literal first argument names the signal: `emit_signal(sig_var, "payload")` names none.
-  const signalName = args[0]?.type === 'string' ? extractString(args[0], ctx.source) : null;
+  const signalName = nameLiteral(args[0], ctx.source);
   if (!signalName) return true;
   addReference(ctx, node, `${receiver}.${signalName}`, 'references');
   const method = node.type === 'attribute_call'
@@ -519,6 +532,9 @@ function claimStringSignalReference(node: SyntaxNode, ctx: ExtractorContext, rec
 const SIGNAL_METHODS = new Set(['emit', 'connect', 'disconnect', 'is_connected']);
 /** Object methods taking a signal's name as a string (`obj.connect("sig", h)`). */
 const STRING_SIGNAL_METHODS = new Set(['connect', 'disconnect', 'emit_signal', 'is_connected']);
+
+/** Callable methods that run the method before them (`_go.call_deferred()`). */
+const CALLABLE_CALLS = new Set(['call', 'call_deferred']);
 
 /**
  * A member call chain inside a body: `model.add_wall(w)`,
@@ -539,13 +555,25 @@ function claimAttribute(node: SyntaxNode, ctx: ExtractorContext): boolean {
     const typed = !!receiver && !receiver.startsWith('?'); // not an untyped (Variant) receiver
     const firstArg = callArguments(seg)[0];
     // `obj.connect("sig", handler)` / `obj.emit_signal("sig")` — on `obj`.
-    if (STRING_SIGNAL_METHODS.has(method) && firstArg?.type === 'string') {
+    if (STRING_SIGNAL_METHODS.has(method) && nameLiteral(firstArg, source)) {
       if (typed) claimStringSignalReference(seg, ctx, receiver!);
       return;
     }
     // `sig.emit(…)` / `obj.sig.connect(handler)` — the segment before names a
     // signal on the receiver before it (`self` for a bare one).
     const prev = kids[index - 1];
+    // `_go.call_deferred()` / `obj.go.call(…)` runs `go`. With a name first,
+    // `obj.call("go")` is Object's own and names another method.
+    if (CALLABLE_CALLS.has(method) && prev?.type === 'identifier' && !nameLiteral(firstArg, source)) {
+      const callee = getNodeText(prev, source);
+      if (index > 1) {
+        const owner = chainPrefixType(kids.slice(0, index - 1), ctx);
+        if (owner && !owner.startsWith('?')) addReference(ctx, seg, `${owner}.${callee}`, 'calls');
+      } else if (receiver === callee && callee !== 'self' && callee !== 'super') {
+        addReference(ctx, seg, callee, 'calls'); // not a local holding a Callable
+      }
+      return;
+    }
     if (SIGNAL_METHODS.has(method) && prev?.type === 'identifier') {
       const owner = index === 1 ? 'self' : chainPrefixType(kids.slice(0, index - 1), ctx);
       if (owner && !owner.startsWith('?')) {
@@ -597,7 +625,7 @@ function claimGdscriptCall(node: SyntaxNode, ctx: ExtractorContext): boolean {
     return claimStringSignalReference(node, ctx);
   }
   if (callee === 'get_node' || callee === 'get_node_or_null' || callee === 'has_node') {
-    const path = firstStringArgument(node, ctx.source);
+    const path = nodePathArgument(node, ctx.source);
     if (path) addNodePathReference(ctx, node, path);
     return true; // claimed either way: no bare `get_node` call ref
   }

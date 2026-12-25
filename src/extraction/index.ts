@@ -3224,7 +3224,7 @@ export class ExtractionOrchestrator {
    * `class_name`, an `extends`, an autoload in project.godot, a scene's root
    * script — none of which is a name the call itself carries, so the
    * by-name rebind above cannot see which edges moved. Instead every stamped
-   * resolution edge out of GDScript in an untouched file is put back as its
+   * resolution edge out of GDScript (and a scene's `[connection]`) in an untouched file is put back as its
    * reference, and every failed GDScript reference is retried (a `X.new` is
    * parked under `new`, which no new definition is ever named). The sync's
    * sweep then resolves them against the post-sync graph, as a full index
@@ -3253,7 +3253,8 @@ export class ExtractionOrchestrator {
       refs.push(ref);
     }
     if (refs.length > 0) this.queries.replaceResolutionEdgesWithUnresolvedRefs(edgeIds, refs);
-    return refs.length + this.queries.retryFailedRefsOfLanguage('gdscript');
+    return refs.length + this.queries.retryFailedRefsOfLanguage('gdscript') +
+      this.queries.retryFailedRefsOfLanguage('godot_resource');
   }
 
   resurrectStaleResolutionEdges(definitionDelta: string[], changedFilePaths: string[], countedUpToEdgeId?: number): number {

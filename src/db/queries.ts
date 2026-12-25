@@ -4486,7 +4486,7 @@ export class QueryBuilder {
         `SELECT e.*, src.file_path AS source_file_path, src.language AS source_language
            FROM edges e
            JOIN nodes src ON src.id = e.source
-          WHERE src.language = 'gdscript'
+          WHERE (src.language = 'gdscript' OR (src.language = 'godot_resource' AND e.kind = 'calls'))
             AND e.kind IN ('calls', 'references', 'instantiates', 'extends', 'implements')
             AND (e.provenance IS NULL OR e.provenance != 'heuristic')
           ORDER BY e.id`

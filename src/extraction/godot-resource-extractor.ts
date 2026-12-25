@@ -2,8 +2,18 @@ import * as path from 'path';
 import { Edge, ExtractionError, ExtractionResult, Node, UnresolvedReference } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
 
+/** `[node name="a" groups=["b"] instance=…]`: a value may hold brackets of its own. */
+const SECTION_HEADER = /^\[([A-Za-z_]\w*)((?:\s+\w+\s*=.*)?)\]\s*$/;
+
+/** The id in `ExtResource("1_abc")`, or Godot 3's `ExtResource( 1 )`. */
+function extResourceId(value: string): string | null {
+  return /^ExtResource\(\s*"?([^")\s]+)"?\s*\)/.exec(value.trim())?.[1] ?? null;
+}
+
 /**
  * Lightweight extractor for Godot text resources (.tscn, .tres, project.godot).
+ * A scene node's `returnType` is what runs on it: its script, or else the scene
+ * it instances.
  */
 export class GodotResourceExtractor {
   private filePath: string;
@@ -72,7 +82,7 @@ export class GodotResourceExtractor {
     for (let i = 0; i < this.lines.length; i++) {
       const line = this.lines[i] ?? '';
       const lineNumber = i + 1;
-      const section = line.match(/^\[([A-Za-z_]+)([^\]]*)\]/);
+      const section = SECTION_HEADER.exec(line);
       if (!section) {
         if (currentOwner) this.extractSectionProperty(currentOwner, line, lineNumber);
         continue;
@@ -132,13 +142,11 @@ export class GodotResourceExtractor {
 
   private extractNodeInstanceReference(owner: Node, attrs: Map<string, string>, line: string, lineNumber: number): void {
     const instance = attrs.get('instance');
-    if (!instance) return;
-
-    const extResourceMatch = instance.match(/^ExtResource\("([^"]+)"\)$/);
-    if (!extResourceMatch) return;
-
-    const resourcePath = this.extResources.get(extResourceMatch[1]!);
+    const id = instance ? extResourceId(instance) : null;
+    const resourcePath = id ? this.extResources.get(id) : undefined;
     if (!resourcePath) return;
+
+    owner.returnType = resourcePath;
 
     this.addReference(owner.id, resourcePath, 'references', lineNumber, line.indexOf('instance='));
     this.addGodotResourceAliasReference(owner.id, resourcePath, 'references', lineNumber, line.indexOf('instance='));
@@ -146,9 +154,12 @@ export class GodotResourceExtractor {
   }
 
   private extractSectionProperty(owner: Node, line: string, lineNumber: number): void {
-    const scriptMatch = line.match(/^\s*script\s*=\s*ExtResource\("([^"]+)"\)/);
-    if (scriptMatch) {
-      const resourcePath = this.extResources.get(scriptMatch[1]!);
+    const script = /^\s*script\s*=\s*(.*)$/.exec(line)?.[1];
+    if (script !== undefined) {
+      const id = extResourceId(script);
+      const resourcePath = id ? this.extResources.get(id) : undefined;
+      // A script of the node's own, even one written in the scene, replaces its instance's.
+      owner.returnType = resourcePath;
       if (resourcePath) {
         this.addReference(owner.id, resourcePath, 'references', lineNumber, line.indexOf('ExtResource'));
         this.addGodotResourceAliasReference(owner.id, resourcePath, 'references', lineNumber, line.indexOf('ExtResource'));
@@ -172,7 +183,9 @@ export class GodotResourceExtractor {
     const fromNode = this.resolveSceneNode(attrs.get('from') || '.');
     const toNode = this.resolveSceneNode(attrs.get('to') || '.');
     const ownerId = fromNode?.id ?? fileNodeId;
-    this.addReference(ownerId, method, 'calls', lineNumber, line.indexOf(method));
+    // The handler is a method of what runs on the `to` node, and of nothing
+    // else: a node with no script has none, whoever else declares the name.
+    if (toNode?.returnType) this.addReference(ownerId, `${toNode.returnType}::${method}`, 'calls', lineNumber, line.indexOf(method));
 
     if (toNode) {
       this.edges.push({
@@ -240,10 +253,10 @@ export class GodotResourceExtractor {
 
   private parseAttributes(text: string): Map<string, string> {
     const attrs = new Map<string, string>();
-    const attrRegex = /([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+    const attrRegex = /([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|(ExtResource\([^)]*\))|([^\s]+))/g;
     let match;
     while ((match = attrRegex.exec(text)) !== null) {
-      attrs.set(match[1]!, match[2] ?? match[3] ?? match[4] ?? '');
+      attrs.set(match[1]!, match[2] ?? match[3] ?? match[4] ?? match[5] ?? '');
     }
     return attrs;
   }
