@@ -195,7 +195,7 @@ function assignmentsTo(name: string, from: SyntaxNode, ctx: ExtractorContext): S
 }
 
 /**
- * The type an untyped `var name = value` keeps: its initializer's, unless an
+ * The type a `var name = value` (no `:=`) keeps: its initializer's, unless an
  * assignment in [from, to) gives it something else (`?` then).
  */
 function untypedType(name: string, value: SyntaxNode, ctx: ExtractorContext, from: number, to: number): string | null {
@@ -209,6 +209,15 @@ function untypedType(name: string, value: SyntaxNode, ctx: ExtractorContext, fro
     if (norm(expressionType(rhs, ctx)) !== norm(initial)) return '?';
   }
   return initial;
+}
+
+/**
+ * The type a declaration without a written one gets from its initializer.
+ * `:=` fixes it for good; a plain `=` leaves a Variant any assignment changes.
+ */
+function initializerType(decl: SyntaxNode, name: string, value: SyntaxNode, ctx: ExtractorContext, from: number, to: number): string | null {
+  if (getChildByField(decl, 'type')?.type === 'inferred_type') return expressionType(value, ctx);
+  return untypedType(name, value, ctx, from, to);
 }
 
 /** Per-file memo of each function's locals, keyed by the function's start offset. */
@@ -273,7 +282,7 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
         at: scope.startIndex,
         end: scope.endIndex,
         // An untyped `p = A.new()` reassigned in the body to another type is a Variant.
-        type: once(() => (declared ? `{${declared}}` : value ? untypedType(name, value, ctx, scope.startIndex, scope.endIndex) : null) ?? '?'),
+        type: once(() => (declared ? `{${declared}}` : value ? initializerType(p, name, value, ctx, scope.startIndex, scope.endIndex) : null) ?? '?'),
       });
     }
   };
@@ -292,7 +301,7 @@ function functionLocals(fn: SyntaxNode, ctx: ExtractorContext): LocalBinding[] {
             name,
             at,
             end,
-            type: once(() => (declared ? `{${declared}}` : value ? untypedType(name, value, ctx, at, end) : null) ?? '?'),
+            type: once(() => (declared ? `{${declared}}` : value ? initializerType(child, name, value, ctx, at, end) : null) ?? '?'),
           });
         }
       } else if (child.type === 'for_statement') {
@@ -677,7 +686,7 @@ function extractMember(node: SyntaxNode, ctx: ExtractorContext): void {
     : value
       ? node.type === 'const_statement'
         ? expressionType(value, ctx)
-        : untypedType(getNodeText(nameNode, source), value, ctx, 0, Number.MAX_SAFE_INTEGER)
+        : initializerType(node, getNodeText(nameNode, source), value, ctx, 0, Number.MAX_SAFE_INTEGER)
       : null;
   const annotations = node.namedChildren
     .filter((c) => c.type === 'annotations')
