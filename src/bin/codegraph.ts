@@ -163,6 +163,10 @@ const packageJson = JSON.parse(
   fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf-8')
 );
 
+// What a person is shown. This fork keeps the release's version for the daemon
+// handshake, which compares plain releases only, and is told apart by a suffix.
+const shownVersion = `${packageJson.version}-gd`;
+
 // Make the version trivial to reach. commander's `.version()` (below) wires up
 // `--version` and `-V`; intercept the spellings it can't — lowercase `-v` and
 // single-dash `-version` — before any parsing. (commander's version short flag
@@ -171,7 +175,7 @@ const packageJson = JSON.parse(
 // the affordance also shows up in `codegraph --help`.
 const firstArg = process.argv[2];
 if (firstArg === '-v' || firstArg === '-version') {
-  console.log(packageJson.version);
+  console.log(shownVersion);
   return;
 }
 
@@ -225,7 +229,7 @@ const chalk = {
 program
   .name('codegraph')
   .description('Code intelligence and knowledge graph for any codebase')
-  .version(packageJson.version)
+  .version(shownVersion)
   // Parsed manually before commander runs (any argv position works); declared
   // here so they show up in --help. NO_COLOR / FORCE_COLOR env vars are also
   // honored, and piped output defaults to no color (#1281).
@@ -2932,7 +2936,7 @@ program
   .command('version')
   .description('Print the installed CodeGraph version (also: -v, --version)')
   .action(() => {
-    console.log(packageJson.version);
+    console.log(shownVersion);
   });
 
 // Parse and run

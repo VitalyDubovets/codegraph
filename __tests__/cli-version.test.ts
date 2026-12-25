@@ -4,7 +4,7 @@
  * The version should be reachable however a user reaches for it — the bare
  * `version` subcommand, lowercase `-v`, single-dash `-version`, plus
  * commander's stock `--version` / `-V`. All of them print the exact
- * package.json version and nothing else.
+ * package.json version with this fork's `-gd` and nothing else.
  *
  * Exercised end-to-end against the built binary (same approach as
  * status-json.test.ts) so the spellings survive future CLI refactors.
@@ -19,7 +19,7 @@ import * as path from 'path';
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const PKG_VERSION = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'),
-).version as string;
+).version as string + '-gd';
 
 function run(args: string[]): string {
   return execFileSync(process.execPath, [BIN, ...args], {
@@ -33,7 +33,7 @@ function run(args: string[]): string {
 
 describe('codegraph version affordances', () => {
   for (const spelling of ['version', '-v', '-version', '--version', '-V']) {
-    it(`\`codegraph ${spelling}\` prints exactly the package version`, () => {
+    it(`\`codegraph ${spelling}\` prints exactly the package version and the fork's suffix`, () => {
       expect(run([spelling])).toBe(PKG_VERSION);
     });
   }

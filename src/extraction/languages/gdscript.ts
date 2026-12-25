@@ -536,6 +536,12 @@ const STRING_SIGNAL_METHODS = new Set(['connect', 'disconnect', 'emit_signal', '
 /** Callable methods that run the method before them (`_go.call_deferred()`). */
 const CALLABLE_CALLS = new Set(['call', 'call_deferred']);
 
+/** `call("go")` / `call_deferred(&"go", …)` on `receiver`: a call of the method it names. */
+function claimNamedCall(node: SyntaxNode, ctx: ExtractorContext, receiver: string): void {
+  const name = nameLiteral(callArguments(node)[0], ctx.source);
+  if (name && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(name)) addReference(ctx, node, `${receiver}.${name}`, 'calls');
+}
+
 /**
  * A member call chain inside a body: `model.add_wall(w)`,
  * `Wall.make(2.0).area()`, `self.model.total()`, `Bus.map_changed.connect(h)`.
@@ -562,9 +568,12 @@ function claimAttribute(node: SyntaxNode, ctx: ExtractorContext): boolean {
     // `sig.emit(…)` / `obj.sig.connect(handler)` — the segment before names a
     // signal on the receiver before it (`self` for a bare one).
     const prev = kids[index - 1];
-    // `_go.call_deferred()` / `obj.go.call(…)` runs `go`. With a name first,
-    // `obj.call("go")` is Object's own and names another method.
-    if (CALLABLE_CALLS.has(method) && prev?.type === 'identifier' && !nameLiteral(firstArg, source)) {
+    // `obj.call_deferred("go")` is Object's own and runs `obj.go`. The string
+    // may as well be an argument of a Callable's (`go.call("x")`): each is
+    // filed, and only the one that is a method resolves.
+    if (CALLABLE_CALLS.has(method) && typed) claimNamedCall(seg, ctx, receiver!);
+    // `_go.call_deferred()` / `obj.go.call(…)` runs `go`.
+    if (CALLABLE_CALLS.has(method) && prev?.type === 'identifier') {
       const callee = getNodeText(prev, source);
       if (index > 1) {
         const owner = chainPrefixType(kids.slice(0, index - 1), ctx);
@@ -623,6 +632,10 @@ function claimGdscriptCall(node: SyntaxNode, ctx: ExtractorContext): boolean {
   }
   if (callee === 'emit_signal' || callee === 'connect') {
     return claimStringSignalReference(node, ctx);
+  }
+  if (CALLABLE_CALLS.has(callee)) {
+    claimNamedCall(node, ctx, 'self');
+    return true;
   }
   if (callee === 'get_node' || callee === 'get_node_or_null' || callee === 'has_node') {
     const path = nodePathArgument(node, ctx.source);
